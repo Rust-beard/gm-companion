@@ -1,8 +1,7 @@
-import React, { useState, useRef, useEffect } from 'react';
-import './App.css';
+import React, { useState, useRef, useEffect, useMemo } from 'react';import './App.css';
 
-const MAX_PLAYERS = 10;
-
+const MAX_PLAYERS = 12;
+const HOVER_DELAY_MS = 1200;
 const PRESET_THEMES = [
   { name: 'Velvet & Gold', bg: '#5c1010', card: '#5a3a24', text: '#e8c368' },
   { name: 'Deep Forest', bg: '#0f2318', card: '#2c3a2a', text: '#d8e8c8' },
@@ -18,6 +17,12 @@ function makeSection(name) {
 }
 function makeStat(preset) {
   return { id: nextId(), note: '', ...preset };
+}
+function getConditionNoteText(combatant) {
+  const conditions = combatant.conditions || [];
+  const lines = conditions.map((c) => `(${c.name})${c.duration != null ? ` for ${c.duration} Turns` : ''}`);
+  if (combatant.note) lines.push(combatant.note);
+  return lines.join('\n');
 }
 function makePlayer(name) {
   return {
@@ -54,22 +59,48 @@ function handleStatDragStart(playerId, sectionId, statId) {
   dragRef.current = { playerId, sectionId, statId };
 }
 const [saveStatus, setSaveStatus] = useState('');
+const [combatants, setCombatants] = useState([]);
+const [sortMode, setSortMode] = useState('none');
+const [round, setRound] = useState(1);
+const [trackerCollapsed, setTrackerCollapsed] = useState(false);
+const [builderOpen, setBuilderOpen] = useState(false);
+const [npcModal, setNpcModal] = useState(null);
+const [combatantNoteModal, setCombatantNoteModal] = useState(null);
+const combatantDragRef = useRef(null);
+const [combatantDragOverId, setCombatantDragOverId] = useState(null);
+const [combatantMenu, setCombatantMenu] = useState(null);
+const [addChoiceOpen, setAddChoiceOpen] = useState(false);
+const [turnCounter, setTurnCounter] = useState(0);
+const [conditionModalFor, setConditionModalFor] = useState(null);
+
+const orderedCombatants = combatants;
+
+function sortCombatants(mode) {
+  setSortMode(mode);
+  if (mode === 'none') return;
+  const dir = mode === 'highest' ? -1 : 1;
+  setCombatants((cs) => [...cs].sort((a, b) => dir * ((Number(a.count) || 0) - (Number(b.count) || 0))));
+}
 const isFirstRender = useRef(true);
 
 function resyncIdCounter(data) {
   let max = 0;
-  data.players.forEach((p) => {
+  (data.players || []).forEach((p) => {
     max = Math.max(max, p.id);
     p.sections.forEach((s) => {
       max = Math.max(max, s.id);
       s.stats.forEach((st) => (max = Math.max(max, st.id)));
     });
   });
+  (data.combatants || []).forEach((c) => {
+    max = Math.max(max, c.id);
+    (c.conditions || []).forEach((cond) => (max = Math.max(max, cond.id)));
+  });
   uid = max + 1;
 }
 
 async function handleSave() {
-  const payload = JSON.stringify({ players, theme }, null, 2);
+const payload = JSON.stringify({ players, theme, combatants, sortMode, round, turnCounter }, null, 2);
   const result = await window.electronAPI.saveFile(payload);
   if (result.ok) {
     window.electronAPI.setDirty(false);
@@ -95,7 +126,10 @@ async function handleLoad() {
     resyncIdCounter(data);
     setPlayers(data.players);
     setTheme(data.theme);
-    window.electronAPI.setDirty(false);
+    setCombatants(data.combatants || []);
+setSortMode(data.sortMode || 'none');
+setRound(data.round || 1);
+setTurnCounter(data.turnCounter || 0);    window.electronAPI.setDirty(false);
     setSaveStatus('Loaded!');
     setTimeout(() => setSaveStatus(''), 2000);
   } catch {
@@ -103,7 +137,7 @@ async function handleLoad() {
     setTimeout(() => setSaveStatus(''), 3000);
   }
 }
-  useEffect(() => {
+useEffect(() => {
     document.documentElement.style.setProperty('--theme-bg', theme.bg);
     document.documentElement.style.setProperty('--theme-card', theme.card);
     document.documentElement.style.setProperty('--theme-text', theme.text);
@@ -124,6 +158,7 @@ useEffect(() => {
     window.addEventListener('mousedown', close);
     return () => window.removeEventListener('mousedown', close);
   }, []);
+
 useEffect(() => {
   function onMove(e) {
     if (!dragRef.current) return;
@@ -153,6 +188,33 @@ useEffect(() => {
     window.removeEventListener('mouseup', onUp);
   };
 }, []);
+
+useEffect(() => {
+  function onMove(e) {
+    if (!combatantDragRef.current) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const rowEl = el && el.closest('[data-combatant-row]');
+    setCombatantDragOverId(rowEl ? Number(rowEl.dataset.combatantId) : null);
+  }
+  function onUp(e) {
+    const dragId = combatantDragRef.current;
+    combatantDragRef.current = null;
+    setCombatantDragOverId(null);
+    if (!dragId) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const rowEl = el && el.closest('[data-combatant-row]');
+    if (!rowEl) return;
+    const targetId = Number(rowEl.dataset.combatantId);
+    if (dragId !== targetId) reorderCombatant(dragId, targetId);
+  }
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  return () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+}, [sortMode]);
+
   function patchPlayer(playerId, patch) {
     setPlayers((ps) => ps.map((p) => (p.id !== playerId ? p : { ...p, ...patch })));
   }
@@ -229,25 +291,101 @@ useEffect(() => {
     );
   }
   function reorderStat(playerId, sectionId, fromId, toId) {
-  setPlayers((ps) =>
-    ps.map((p) => {
-      if (p.id !== playerId) return p;
-      return {
-        ...p,
-        sections: p.sections.map((s) => {
-          if (s.id !== sectionId) return s;
-          const stats = [...s.stats];
-          const fromIdx = stats.findIndex((st) => st.id === fromId);
-          const toIdx = stats.findIndex((st) => st.id === toId);
-          if (fromIdx === -1 || toIdx === -1) return s;
-          const [moved] = stats.splice(fromIdx, 1);
-          stats.splice(toIdx, 0, moved);
-          return { ...s, stats };
-        }),
-      };
-    })
-  );
+    setPlayers((ps) =>
+      ps.map((p) => {
+        if (p.id !== playerId) return p;
+        return {
+          ...p,
+          sections: p.sections.map((s) => {
+            if (s.id !== sectionId) return s;
+            const stats = [...s.stats];
+            const fromIdx = stats.findIndex((st) => st.id === fromId);
+            const toIdx = stats.findIndex((st) => st.id === toId);
+            if (fromIdx === -1 || toIdx === -1) return s;
+            const [moved] = stats.splice(fromIdx, 1);
+            stats.splice(toIdx, 0, moved);
+            return { ...s, stats };
+          }),
+        };
+      })
+    );
+  }
+
+function addNpc(data) {
+  setCombatants((cs) => [
+    ...cs,
+    {
+      id: nextId(),
+      kind: 'npc',
+      playerId: null,
+      name: data.name,
+      portrait: data.portrait || null,
+      health: data.hasHealth ? { current: data.healthMax, max: data.healthMax } : null,
+      count: data.count,
+    note: '',
+      extraStats: data.extraStats || [],
+      conditions: [],
+    },
+  ]);
 }
+function updateCombatant(id, patch) {
+  setCombatants((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+}
+function removeCombatant(id) {
+  setCombatants((cs) => cs.filter((c) => c.id !== id));
+}
+function reorderCombatant(fromId, toId) {
+  setCombatants((cs) => {
+    const list = [...cs];
+    const fromIdx = list.findIndex((c) => c.id === fromId);
+    const toIdx = list.findIndex((c) => c.id === toId);
+    if (fromIdx === -1 || toIdx === -1) return cs;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    return list;
+  });
+}
+function endCombat() {
+  setCombatants([]);
+  setRound(1);
+  setTurnCounter(0);
+  setSortMode('none');
+}
+function nextTurn() {
+  if (combatants.length === 0) return;
+  const willAdvanceRound = turnCounter + 1 >= combatants.length;
+  setCombatants((cs) => {
+    const [first, ...rest] = cs;
+    return [...rest, first];
+  });
+  setTurnCounter((t) => {
+    const next = t + 1;
+    if (next >= combatants.length) {
+      setRound((r) => r + 1);
+      return 0;
+    }
+    return next;
+  });
+  if (willAdvanceRound) {
+    decrementConditions();
+  }
+}
+function prevTurn() {
+  if (combatants.length === 0) return;
+  setCombatants((cs) => {
+    const last = cs[cs.length - 1];
+    return [last, ...cs.slice(0, -1)];
+  });
+  setTurnCounter((t) => {
+    const prev = t - 1;
+    if (prev < 0) {
+      setRound((r) => Math.max(1, r - 1));
+      return Math.max(0, combatants.length - 1);
+    }
+    return prev;
+  });
+}
+
   function addStat(playerId, sectionId, draft) {
     setPlayers((ps) =>
       ps.map((p) =>
@@ -270,6 +408,87 @@ useEffect(() => {
     if (players.length >= MAX_PLAYERS) return;
     setPlayers((ps) => [...ps, makePlayer('New Character')]);
   }
+  function addPlayerCombatant(playerId) {
+  const p = players.find((pl) => pl.id === playerId);
+  if (!p) return;
+  setCombatants((cs) => [
+    ...cs,
+    {
+      id: nextId(),
+      kind: 'player',
+      playerId: p.id,
+      name: p.name,
+      portrait: p.portrait,
+      health: null,
+      count: '',
+    note: '',
+      extraStats: [],
+      conditions: [],
+    },
+  ]);
+}
+function addExtraStatToCombatant(id) {
+  setCombatants((cs) =>
+    cs.map((c) => (c.id === id && c.extraStats.length < 3 ? { ...c, extraStats: [...c.extraStats, { label: '', value: '' }] } : c))
+  );
+}
+function updateExtraStatOnCombatant(id, idx, patch) {
+  setCombatants((cs) =>
+    cs.map((c) =>
+      c.id !== id ? c : { ...c, extraStats: c.extraStats.map((s, i) => (i === idx ? { ...s, ...patch } : s)) }
+    )
+  );
+}
+function removeExtraStatFromCombatant(id, idx) {
+  setCombatants((cs) =>
+    cs.map((c) => (c.id !== id ? c : { ...c, extraStats: c.extraStats.filter((_, i) => i !== idx) }))
+  );
+}
+function addCondition(combatantId, name, duration) {
+  setCombatants((cs) =>
+    cs.map((c) => {
+      if (c.id !== combatantId) return c;
+      const newCondition = { id: nextId(), name, duration };
+      return { ...c, conditions: [newCondition, ...(c.conditions || [])] };
+    })
+  );
+}
+function decrementConditions() {
+  setCombatants((cs) =>
+    cs.map((c) => {
+      if (!c.conditions || c.conditions.length === 0) return c;
+      const remaining = c.conditions
+        .map((cond) => (cond.duration == null ? cond : { ...cond, duration: cond.duration - 1 }))
+        .filter((cond) => cond.duration == null || cond.duration > 0);
+      return { ...c, conditions: remaining };
+    })
+  );
+}
+function openCombatantMenu(e, combatantId) {
+  e.preventDefault();
+  e.stopPropagation();
+  setCombatantMenu({ x: e.clientX, y: e.clientY, combatantId });
+}
+function getCombatantDisplay(c) {
+  if (c.kind === 'player') {
+    const p = players.find((pl) => pl.id === c.playerId);
+    return {
+      name: p ? p.name : c.name + ' (missing)',
+      portrait: p ? p.portrait : c.portrait,
+      health: p ? p.health : null,
+    };
+  }
+  return { name: c.name, portrait: c.portrait, health: c.health };
+}
+function setCombatantHealthCurrent(c, current) {
+  if (c.kind === 'player') {
+    const p = players.find((pl) => pl.id === c.playerId);
+    if (!p) return;
+    patchPlayer(p.id, { health: { ...p.health, current: Math.max(0, Math.min(current, p.health.max)) } });
+  } else {
+    updateCombatant(c.id, { health: { ...c.health, current: Math.max(0, Math.min(current, c.health.max)) } });
+  }
+}
   function handlePortraitUpload(playerId, file) {
     const reader = new FileReader();
     reader.onload = () => patchPlayer(playerId, { portrait: reader.result });
@@ -294,6 +513,23 @@ function openPlayerMenu(e, playerId) {
 const playerBeingEdited = players.find((p) => p.id === renamePlayerId);
 
 return (
+    <div className="app-shell">
+<CombatSidebar
+        combatants={combatants}
+        orderedCombatants={orderedCombatants}
+        sortMode={sortMode}
+        round={round}
+        collapsed={trackerCollapsed}
+        disabled={builderOpen}
+        onToggleCollapsed={() => setTrackerCollapsed((v) => !v)}
+        onBuildCombat={() => setBuilderOpen(true)}
+        onNextTurn={nextTurn}
+        onPrevTurn={prevTurn}
+        getCombatantDisplay={getCombatantDisplay}
+        onCombatantMenu={openCombatantMenu}
+        onHealthChange={(c, v) => setCombatantHealthCurrent(c, v)}
+        onHoverNote={setHoverNote}
+      />
     <div className="app">
       <header className="app-header">
         <div>
@@ -344,12 +580,21 @@ return (
         )}
       </main>
 
-      {hoverNote && hoverNote.text && (
-        <div className="tooltip" style={{ left: hoverNote.x + 14, top: hoverNote.y + 14 }}>
-          <div className="tooltip-label">note</div>
-          {hoverNote.text}
-        </div>
-      )}
+    {hoverNote && hoverNote.text && (() => {
+  const gap = 10;
+  const estWidth = 260;
+  const spaceRight = window.innerWidth - hoverNote.anchorRight;
+  const placeLeft = spaceRight < estWidth + gap;
+  const style = placeLeft
+    ? { right: window.innerWidth - hoverNote.anchorLeft + gap, top: hoverNote.anchorTop }
+    : { left: hoverNote.anchorRight + gap, top: hoverNote.anchorTop };
+  return (
+    <div className="tooltip" style={style}>
+      <div className="tooltip-label">note</div>
+      {hoverNote.text}
+    </div>
+  );
+})()}
 
       {menu && (
         <div ref={menuRef} className="context-menu" style={{ left: menu.x, top: menu.y }}>
@@ -562,9 +807,106 @@ return (
         />
       )}
 
-      {themeOpen && (
+{themeOpen && (
         <ThemeModal theme={theme} onChange={setTheme} onClose={() => setThemeOpen(false)} />
       )}
+    </div>
+
+    {combatantMenu && (
+      <div className="context-menu" style={{ left: combatantMenu.x, top: combatantMenu.y }} onMouseLeave={() => setCombatantMenu(null)}>
+        <button
+          className="menu-item"
+          onClick={() => {
+            const c = combatants.find((cc) => cc.id === combatantMenu.combatantId);
+            setCombatantNoteModal({ combatantId: combatantMenu.combatantId, initialNote: c ? c.note : '' });
+            setCombatantMenu(null);
+          }}
+        >
+          📝 Note
+        </button>
+        <button
+          className="menu-item danger"
+          onClick={() => {
+            removeCombatant(combatantMenu.combatantId);
+            setCombatantMenu(null);
+          }}
+        >
+          🗑 Delete
+        </button>
+      </div>
+    )}
+
+    {builderOpen && (
+      <CombatBuilderModal
+        combatants={combatants}
+        orderedCombatants={orderedCombatants}
+        sortMode={sortMode}
+onSortModeChange={sortCombatants}     
+   onClose={() => setBuilderOpen(false)}
+   onEndCombat={endCombat}
+   onAddCondition={(id) => setConditionModalFor(id)}
+        onAddClick={() => setAddChoiceOpen(true)}
+        onDeleteCombatant={removeCombatant}
+        onEditNote={(id) => {
+          const c = combatants.find((cc) => cc.id === id);
+          setCombatantNoteModal({ combatantId: id, initialNote: c ? c.note : '' });
+        }}
+        getCombatantDisplay={getCombatantDisplay}
+        onHealthChange={(c, v) => setCombatantHealthCurrent(c, v)}
+        onCountChange={(id, v) => updateCombatant(id, { count: v === '' ? '' : Number(v) })}
+        onAddExtraStat={addExtraStatToCombatant}
+        onUpdateExtraStat={updateExtraStatOnCombatant}
+        onRemoveExtraStat={removeExtraStatFromCombatant}
+        onDragStart={(id) => { combatantDragRef.current = id; }}
+        dragOverId={combatantDragOverId}
+        onHoverNote={setHoverNote}
+      />
+    )}
+
+    {addChoiceOpen && (
+      <AddCombatantChoiceModal
+        players={players}
+        onClose={() => setAddChoiceOpen(false)}
+        onPickPlayer={(id) => {
+          addPlayerCombatant(id);
+          setAddChoiceOpen(false);
+        }}
+        onPickNpc={() => {
+          setAddChoiceOpen(false);
+          setNpcModal(true);
+        }}
+      />
+    )}
+
+    {npcModal && (
+      <NpcModal
+        onClose={() => setNpcModal(false)}
+        onSave={(data) => {
+          addNpc(data);
+          setNpcModal(false);
+        }}
+      />
+    )}
+
+    {combatantNoteModal && (
+      <CombatantNoteModal
+        initialNote={combatantNoteModal.initialNote}
+        onClose={() => setCombatantNoteModal(null)}
+        onSave={(text) => {
+          updateCombatant(combatantNoteModal.combatantId, { note: text });
+          setCombatantNoteModal(null);
+        }}
+      />
+    )}
+    {conditionModalFor && (
+      <ConditionModal
+        onClose={() => setConditionModalFor(null)}
+        onSave={(data) => {
+          addCondition(conditionModalFor, data.name, data.duration);
+          setConditionModalFor(null);
+        }}
+      />
+    )}
     </div>
   );
 }
@@ -666,7 +1008,30 @@ onAddSection,
   );
 }
 
-function StatRow({ stat, sectionId, playerId, onChange, onContextMenu, onHoverNote, onDragStart, isDragging, isDragOver }) {  const [editingText, setEditingText] = useState(false);
+function StatRow({ stat, sectionId, playerId, onChange, onContextMenu, onHoverNote, onDragStart, isDragging, isDragOver }) {
+const hoverTimerRef = useRef(null);
+
+function handleMouseEnter(e) {
+  if (!stat.note) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  hoverTimerRef.current = setTimeout(() => {
+    onHoverNote({
+      anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+      text: stat.note,
+    });
+  }, HOVER_DELAY_MS);
+}
+function handleMouseMove(e) {
+  if (!stat.note || !hoverShownRef.current) return;
+  onHoverNote({ x: e.clientX, y: e.clientY, text: stat.note });
+}
+function handleMouseLeave() {
+  clearTimeout(hoverTimerRef.current);
+  onHoverNote(null);
+}
+  const [editingText, setEditingText] = useState(false);
   const [textDraft, setTextDraft] = useState(stat.value);
 
 const rowProps = {
@@ -675,9 +1040,8 @@ className: `stat-row${isDragging ? ' dragging' : ''}${isDragOver ? ' drag-over' 
   'data-section-id': sectionId,
   'data-stat-id': stat.id,
   onContextMenu,
-  onMouseEnter: (e) => stat.note && onHoverNote({ x: e.clientX, y: e.clientY, text: stat.note }),
-  onMouseMove: (e) => stat.note && onHoverNote({ x: e.clientX, y: e.clientY, text: stat.note }),
-  onMouseLeave: () => onHoverNote(null),
+  onMouseEnter: handleMouseEnter,
+onMouseLeave: handleMouseLeave,
 };
 
 const handle = (
@@ -976,5 +1340,483 @@ function ThemeModal({ theme, onChange, onClose }) {
         </div>
       </div>
     </Overlay>
+  );
+}
+function AddCombatantChoiceModal({ players, onPickNpc, onPickPlayer, onClose }) {
+  const [step, setStep] = useState('choose');
+
+  if (step === 'player') {
+    return (
+      <Overlay onClose={onClose}>
+        <div className="modal">
+          <div className="modal-title-row">
+            <div className="modal-title">Pick a Character</div>
+            <button className="close-x" onClick={onClose}>✕</button>
+          </div>
+          <div className="player-pick-list">
+            {players.length === 0 && <div className="empty-hint">No characters on the dashboard yet.</div>}
+            {players.map((p) => (
+              <button key={p.id} className="player-pick-row" onClick={() => onPickPlayer(p.id)}>
+                <span className="player-pick-portrait">
+                  {p.portrait ? <img src={p.portrait} alt="" /> : <span>?</span>}
+                </span>
+                {p.name}
+              </button>
+            ))}
+          </div>
+          <div className="modal-actions">
+            <button className="btn-ghost" onClick={() => setStep('choose')}>← Back</button>
+          </div>
+        </div>
+      </Overlay>
+    );
+  }
+
+  return (
+    <Overlay onClose={onClose}>
+      <div className="modal small">
+        <div className="modal-title">Add Combatant</div>
+        <div className="triple-row">
+          <button className="type-btn" onClick={() => setStep('player')}>Player</button>
+          <button className="type-btn" onClick={onPickNpc}>NPC</button>
+        </div>
+        <div className="modal-actions">
+          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+
+function NpcModal({ onClose, onSave }) {
+  const [name, setName] = useState('');
+  const [hasHealth, setHasHealth] = useState(false);
+  const [healthMax, setHealthMax] = useState(10);
+  const [portrait, setPortrait] = useState(null);
+  const [count, setCount] = useState('');
+  const [extraStats, setExtraStats] = useState([]);
+  const fileRef = useRef(null);
+
+  function addExtraStat() {
+    if (extraStats.length >= 3) return;
+    setExtraStats((s) => [...s, { label: '', value: '' }]);
+  }
+  function updateExtraStat(idx, patch) {
+    setExtraStats((s) => s.map((st, i) => (i === idx ? { ...st, ...patch } : st)));
+  }
+  function removeExtraStat(idx) {
+    setExtraStats((s) => s.filter((_, i) => i !== idx));
+  }
+  function handlePortraitFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => setPortrait(reader.result);
+    reader.readAsDataURL(file);
+  }
+
+  function handleSave() {
+    if (!name.trim()) return;
+    onSave({
+      name: name.trim(),
+      hasHealth,
+      healthMax: Math.max(1, Number(healthMax) || 10),
+      portrait,
+      count: count === '' ? '' : Number(count),
+      extraStats: extraStats.filter((s) => s.label.trim()),
+    });
+  }
+
+  return (
+    <Overlay onClose={onClose}>
+      <div className="modal">
+        <div className="modal-title-row">
+          <div className="modal-title">New NPC / Effect</div>
+          <button className="close-x" onClick={onClose}>✕</button>
+        </div>
+
+        <label>Name (required)</label>
+        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Goblin Scout, Lair Action" />
+
+        <label>Count (initiative number, optional)</label>
+        <input type="number" value={count} onChange={(e) => setCount(e.target.value)} />
+
+        <label>Portrait (optional)</label>
+        <div className="triple-row">
+          <button type="button" className="portrait" onClick={() => fileRef.current.click()}>
+            {portrait ? <img src={portrait} alt="" /> : <span>+</span>}
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={(e) => e.target.files[0] && handlePortraitFile(e.target.files[0])}
+          />
+        </div>
+
+        <label>Health (optional)</label>
+        <div className="triple-row">
+          <button className={`type-btn ${hasHealth ? 'active' : ''}`} onClick={() => setHasHealth(true)}>Has Health</button>
+          <button className={`type-btn ${!hasHealth ? 'active' : ''}`} onClick={() => setHasHealth(false)}>No Health</button>
+          {hasHealth && <input type="number" value={healthMax} onChange={(e) => setHealthMax(e.target.value)} />}
+        </div>
+
+        <label>Extra Stats (optional, up to 3)</label>
+        {extraStats.map((s, i) => (
+          <div className="triple-row" key={i}>
+            <input
+              value={s.label}
+              maxLength={5}
+              placeholder="Label"
+              onChange={(e) => updateExtraStat(i, { label: e.target.value })}
+            />
+            <input
+              value={s.value}
+              maxLength={3}
+              placeholder="000"
+              onChange={(e) => updateExtraStat(i, { value: e.target.value.replace(/\D/g, '') })}
+            />
+            <button className="btn-ghost" onClick={() => removeExtraStat(i)}>✕</button>
+          </div>
+        ))}
+        {extraStats.length < 3 && (
+          <button className="add-stat-btn" onClick={addExtraStat}>+ Add Extra Stat</button>
+        )}
+
+        <div className="modal-actions">
+          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="btn-primary" onClick={handleSave}>Add to Combat</button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+
+function CombatantNoteModal({ initialNote, onClose, onSave }) {
+  const [note, setNote] = useState(initialNote || '');
+  return (
+    <Overlay onClose={onClose}>
+      <div className="modal small">
+        <div className="modal-title">Combatant Note</div>
+        <textarea autoFocus rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
+        <div className="modal-actions">
+          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="btn-primary" onClick={() => onSave(note)}>Save</button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+function ConditionModal({ onClose, onSave }) {
+  const [name, setName] = useState('');
+  const [duration, setDuration] = useState('');
+  function handleSave() {
+    if (!name.trim()) return;
+    onSave({ name: name.trim(), duration: duration === '' ? null : Math.max(1, Number(duration) || 1) });
+  }
+  return (
+    <Overlay onClose={onClose}>
+      <div className="modal small">
+        <div className="modal-title">Add Condition</div>
+        <label>Condition Name</label>
+        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Poisoned, Blessed" />
+        <label>Duration in Rounds (optional)</label>
+        <input type="number" value={duration} onChange={(e) => setDuration(e.target.value)} placeholder="Indefinite" />
+        <div className="modal-actions">
+          <button className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button className="btn-primary" onClick={handleSave}>Add</button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+function HealthBar({ current, max, onChange }) {
+  const pct = Math.max(0, Math.min(100, (current / (max || 1)) * 100));
+  return (
+    <div className="health-editor">
+      <div className="health-editor-label">
+        HP: {max} /
+        <input
+          type="number"
+          className="health-editor-input"
+          value={current}
+          min={0}
+          max={max}
+          onChange={(e) => onChange(Math.max(0, Math.min(max, Number(e.target.value) || 0)))}
+        />
+      </div>
+      <div className="health-editor-track">
+        <div className="health-editor-fill" style={{ width: `${pct}%` }} />
+        <input
+          type="range"
+          min={0}
+          max={max}
+          value={current}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className="health-editor-range"
+        />
+      </div>
+    </div>
+  );
+}
+function CombatSidebar({
+  orderedCombatants,
+  round,
+  collapsed,
+  disabled,
+  onToggleCollapsed,
+  onBuildCombat,
+  onNextTurn,
+  onPrevTurn,
+  getCombatantDisplay,
+  onCombatantMenu,
+  onHealthChange,
+  onHoverNote,
+}) {
+  return (
+    <div className={`combat-sidebar ${collapsed ? 'collapsed' : ''} ${disabled ? 'inert' : ''}`}>
+      <div className="combat-sidebar-panel">
+        <div className="combat-title-card">
+          <div className="combat-title-text">Combat Tracker</div>
+          <div className="combat-round">Round {round}</div>
+          <button className="btn-ghost combat-build-btn" onClick={onBuildCombat}>Build Combat</button>
+          <div className="combat-turn-controls">
+            <button className="btn-ghost" onClick={onPrevTurn}>◀</button>
+            <button className="btn-ghost" onClick={onNextTurn}>▶</button>
+          </div>
+        </div>
+        <div className="combat-list">
+          {orderedCombatants.length === 0 && (
+            <div className="empty-hint combat-empty">No combatants yet. Click "Build Combat" to add some.</div>
+          )}
+          {orderedCombatants.map((c, i) => (
+            <CombatantSlot
+              key={c.id}
+              combatant={c}
+              display={getCombatantDisplay(c)}
+              isActive={i === 0}
+              showArrow={i === 0}
+              onContextMenu={(e) => onCombatantMenu(e, c.id)}
+              onHealthChange={onHealthChange}
+              onHoverNote={onHoverNote}
+            />
+          ))}
+        </div>
+      </div>
+      <button className="combat-sidebar-tab" onClick={onToggleCollapsed}>
+        {collapsed ? '▶' : '◀'}
+      </button>
+    </div>
+  );
+}
+
+function CombatantSlot({ combatant, display, isActive, showArrow, onContextMenu, onHealthChange, onHoverNote }) {
+  const hoverTimerRef = useRef(null);
+  function handleMouseEnter(e) {
+    const text = getConditionNoteText(combatant);
+    if (!text) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    hoverTimerRef.current = setTimeout(() => {
+      onHoverNote({ anchorTop: rect.top, anchorLeft: rect.left, anchorRight: rect.right, text });
+    }, HOVER_DELAY_MS);
+  }
+  function handleMouseLeave() {
+    clearTimeout(hoverTimerRef.current);
+    onHoverNote(null);
+  }
+  const conditions = combatant.conditions || [];
+
+  return (
+    <div className="combat-slot-wrap">
+      <div
+        className={`combat-slot ${isActive ? 'active' : ''}`}
+        onContextMenu={onContextMenu}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+      >
+        <div className="combat-slot-main">
+          <div className="combat-slot-portrait">
+            {display.portrait ? <img src={display.portrait} alt="" /> : null}
+          </div>
+          <div className="combat-slot-info">
+            <div className="combat-slot-top-row">
+              <div className="combat-slot-name">{display.name}</div>
+              {display.health && (
+                <HealthBar
+                  current={display.health.current}
+                  max={display.health.max}
+                  onChange={(v) => onHealthChange(combatant, v)}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="combat-slot-conditions">
+          {conditions.length === 0 && <span className="condition-badge okay">Okay</span>}
+          {conditions.length > 0 && conditions.length <= 3 &&
+            conditions.map((cond) => (
+              <span key={cond.id} className="condition-badge">
+                {cond.name}{cond.duration != null ? ` (${cond.duration})` : ''}
+              </span>
+            ))}
+          {conditions.length > 3 && <span className="condition-badge see-notes">See Notes</span>}
+        </div>
+        {combatant.extraStats && combatant.extraStats.length > 0 && (
+          <div className="combat-slot-extra">
+            {combatant.extraStats.map((s, i) => (
+              <span key={i} className="combat-slot-extra-badge">{s.label}:{s.value}</span>
+            ))}
+          </div>
+        )}
+      </div>
+      {showArrow && <div className="combat-slot-arrow">▼</div>}
+    </div>
+  );
+}
+function CombatBuilderModal({
+  orderedCombatants,
+  sortMode,
+  onSortModeChange,
+  onClose,
+  onAddClick,
+  onEndCombat,
+  onDeleteCombatant,
+  onEditNote,
+  getCombatantDisplay,
+  onHealthChange,
+  onCountChange,
+  onAddExtraStat,
+  onUpdateExtraStat,
+  onRemoveExtraStat,
+  onDragStart,
+  dragOverId,
+  onAddCondition,
+  onHoverNote,
+}) {
+  return (
+    <div className="builder-overlay">
+      <div className="builder-window">
+        <div className="builder-header">
+  <div className="builder-title">Combat Builder</div>
+  <div className="builder-sort">
+    <label>Sort By:</label>
+    <select value={sortMode} onChange={(e) => onSortModeChange(e.target.value)}>
+      <option value="none">None</option>
+      <option value="lowest">Lowest</option>
+      <option value="highest">Highest</option>
+    </select>
+  </div>
+  <button className="btn-ghost" onClick={onEndCombat}>End Combat</button>
+  <button className="close-x" onClick={onClose}>✕</button>
+</div>
+
+        <div className="builder-list">
+          {orderedCombatants.map((c) => (
+            <BuilderRow
+              key={c.id}
+              combatant={c}
+              display={getCombatantDisplay(c)}
+              sortMode={sortMode}
+              dragOver={dragOverId === c.id}
+              onDragStart={() => onDragStart(c.id)}
+              onDelete={() => onDeleteCombatant(c.id)}
+              onEditNote={() => onEditNote(c.id)}
+              onHealthChange={(v) => onHealthChange(c, v)}
+              onCountChange={(v) => onCountChange(c.id, v)}
+              onAddExtraStat={() => onAddExtraStat(c.id)}
+              onUpdateExtraStat={(idx, patch) => onUpdateExtraStat(c.id, idx, patch)}
+              onRemoveExtraStat={(idx) => onRemoveExtraStat(c.id, idx)}
+              onHoverNote={onHoverNote}
+              onAddCondition={() => onAddCondition(c.id)}
+            />
+          ))}
+        </div>
+
+        <button className="builder-add-btn" onClick={onAddClick}>
+          <span>+</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function BuilderRow({
+  combatant,
+  display,
+  sortMode,
+  dragOver,
+  onDragStart,
+  onDelete,
+  onEditNote,
+  onHealthChange,
+  onCountChange,
+  onAddExtraStat,
+  onUpdateExtraStat,
+  onRemoveExtraStat,
+  onHoverNote,
+  onAddCondition,
+}) {
+  const hoverTimerRef = useRef(null);
+ function handleMouseEnter(e) {
+    const text = getConditionNoteText(combatant);
+    if (!text) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    hoverTimerRef.current = setTimeout(() => {
+      onHoverNote({ anchorTop: rect.top, anchorLeft: rect.left, anchorRight: rect.right, text });
+    }, HOVER_DELAY_MS);
+  }
+  function handleMouseLeave() {
+    clearTimeout(hoverTimerRef.current);
+    onHoverNote(null);
+  }
+
+  return (
+    <div
+      className={`builder-row ${dragOver ? 'drag-over' : ''}`}
+      data-combatant-row="true"
+      data-combatant-id={combatant.id}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+    >
+      <span className="drag-handle" onMouseDown={(e) => { e.preventDefault(); onDragStart(); }}>⋮⋮</span>
+      <div className="builder-portrait">
+        {display.portrait ? <img src={display.portrait} alt="" /> : null}
+      </div>
+      <div className="builder-name">{display.name}</div>
+
+      <div className="builder-field">
+        <label>Count</label>
+        <input type="number" value={combatant.count} onChange={(e) => onCountChange(e.target.value)} />
+      </div>
+
+      {display.health && (
+        <div className="builder-field">
+          <HealthBar current={display.health.current} max={display.health.max} onChange={onHealthChange} />
+        </div>
+      )}
+
+      {combatant.extraStats.map((s, i) => (
+        <div className="builder-field" key={i}>
+          <input className="builder-extra-label" value={s.label} maxLength={5} onChange={(e) => onUpdateExtraStat(i, { label: e.target.value })} />
+          <input className="builder-extra-value" value={s.value} maxLength={3} onChange={(e) => onUpdateExtraStat(i, { value: e.target.value.replace(/\D/g, '') })} />
+          <button className="btn-ghost" onClick={() => onRemoveExtraStat(i)}>✕</button>
+        </div>
+      ))}
+      {combatant.extraStats.length < 3 && (
+        <button className="builder-add-stat" onClick={onAddExtraStat}>+</button>
+      )}
+
+{combatant.conditions && combatant.conditions.length > 0 && (
+        <div className="builder-condition-list">
+          {combatant.conditions.map((cond) => (
+            <span key={cond.id} className="builder-condition-badge">
+              {cond.name}{cond.duration != null ? ` (${cond.duration})` : ''}
+            </span>
+          ))}
+        </div>
+      )}
+      <button className="btn-ghost" onClick={onAddCondition}>🩹 Condition</button>
+      <button className="btn-ghost" onClick={onEditNote}>📝</button>
+      <button className="btn-ghost" onClick={onDelete}>🗑</button>
+    </div>
   );
 }
